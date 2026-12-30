@@ -1,5 +1,7 @@
 # FW LUA Script v3.0
 
+> **Phillip's fork** — I use this with Forsaken World 773. Always back up your Lua files before decrypting or re-encrypting, and test on a copy first. See also [fw-eledit](https://github.com/count0nz/fw-eledit).
+
 A tool for decrypting and encrypting Lua bytecode files from Forsaken World (and other Lua-based games).  
 Supports Lua 1.0 through 5.5, with native Lua 5.1 support bundled out of the box.
 
