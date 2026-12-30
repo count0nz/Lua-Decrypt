@@ -4,9 +4,10 @@ a = Analysis(
     ['fw_lua_script.py'],
     pathex=[],
     binaries=[],
-    # icon.ico bundled inside the exe; unluac.jar and luac.exe are NOT
-    # bundled — they must sit next to the final .exe at runtime.
-    datas=[('icon.ico', '.')],
+    # Bundle tools inside the exe so a downloaded release works alone.
+    # _search_dirs() checks sys._MEIPASS first.
+    datas=[('icon.ico', '.'), ('unluac.jar', '.'), ('luac.exe', '.'),
+           ('lua51.dll', '.'), ('lua5.1.dll', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
