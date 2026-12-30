@@ -13,6 +13,7 @@ Version notes:
 """
 
 import sys, os, subprocess, tempfile, shutil, argparse, re
+from datetime import datetime
 from pathlib import Path
 
 # Suppress CMD window flash on Windows when spawning subprocesses
@@ -240,7 +241,8 @@ def _search_dirs() -> list[Path]:
     if getattr(sys, 'frozen', False):
         dirs.append(Path(sys.executable).parent)
     dirs.append(Path(__file__).parent)
-    dirs.append(Path(os.getcwd()))
+    # NOTE: current working directory deliberately not searched, so a
+    # planted luac.exe/unluac.jar in an untrusted folder is never run.
     return dirs
 
 
@@ -375,6 +377,65 @@ def _unluac_supports_version_flag(java: str, jar: str) -> bool:
     return supported
 
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# OUTPUT SAFETY
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _same_path(a: str, b: str) -> bool:
+    try:
+        return Path(a).resolve() == Path(b).resolve()
+    except Exception:
+        return os.path.abspath(a) == os.path.abspath(b)
+
+
+def _backup_existing(output: Path) -> Path | None:
+    """Timestamped backup of an existing output before it is replaced."""
+    if not output.is_file():
+        return None
+    stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+    backup = output.with_name(f"{output.name}.{stamp}.bak")
+    n = 1
+    while backup.exists():
+        backup = output.with_name(f"{output.name}.{stamp}-{n}.bak")
+        n += 1
+    shutil.copy2(output, backup)
+    return backup
+
+
+def _atomic_replace(temp_path: Path, output: Path) -> None:
+    """Back up any existing output, then atomically replace it."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    _backup_existing(output)
+    os.replace(temp_path, output)
+
+
+def _atomic_write_text(output_path: str, text: str) -> None:
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(output.parent), suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(text)
+        if Path(tmp).stat().st_size == 0:
+            raise RuntimeError("Refusing to write empty output file.")
+        _atomic_replace(Path(tmp), output)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _check_batch_roots(input_dir: str, output_dir: str) -> tuple[Path, Path]:
+    in_root = Path(input_dir).resolve()
+    out_root = Path(output_dir).resolve()
+    if not in_root.is_dir():
+        raise RuntimeError("Input folder does not exist or is not a folder.")
+    if out_root == in_root or in_root in out_root.parents:
+        raise RuntimeError(
+            "Output folder must not be the input folder or inside it; "
+            "batch would re-process its own output.")
+    return in_root, out_root
+
 # ─────────────────────────────────────────────────────────────────────────────
 # CORE OPERATIONS
 # ─────────────────────────────────────────────────────────────────────────────
@@ -395,6 +456,8 @@ def decrypt(input_path: str, output_path: str,
     (source_text, resolved_version)
         resolved_version is the detected or requested version string.
     """
+    if _same_path(input_path, output_path):
+        raise RuntimeError("Output must not be the same file as input; original would be destroyed.")
     st = tools_status()
 
     if not st["java"]:
@@ -444,7 +507,9 @@ def decrypt(input_path: str, output_path: str,
 
     source = result.stdout.decode('utf-8', errors='replace')
     source = decode_lua_escaped_utf8(source)
-    Path(output_path).write_text(source, encoding='utf-8')
+    if not source.strip():
+        raise RuntimeError("unluac produced empty output; refusing to write it.")
+    _atomic_write_text(output_path, source)
     return source, resolved_version or 'unknown'
 
 
@@ -455,6 +520,8 @@ def encrypt(input_path: str, output_path: str,
 
     Returns (file_size_bytes, lua_version_used).
     """
+    if _same_path(input_path, output_path):
+        raise RuntimeError("Output must not be the same file as input; original would be destroyed.")
     luac = find_luac(lua_version)
 
     if not luac:
@@ -466,41 +533,62 @@ def encrypt(input_path: str, output_path: str,
             f"Download (Linux):   sudo apt install lua{lua_version}"
         )
 
-    cmd = [luac, "-o", output_path, input_path]
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_out = tempfile.mkstemp(dir=str(output.parent), suffix='.tmp')
+    os.close(fd)
+    cmd = [luac, "-o", tmp_out, input_path]
 
     try:
         result = subprocess.run(cmd, capture_output=True, timeout=30,
                                 creationflags=_NO_WINDOW)
     except subprocess.TimeoutExpired:
+        if os.path.exists(tmp_out):
+            os.unlink(tmp_out)
         raise RuntimeError("luac timed out after 30 seconds.")
     except FileNotFoundError as e:
+        if os.path.exists(tmp_out):
+            os.unlink(tmp_out)
         raise RuntimeError(f"Failed to run luac: {e}")
 
     if result.returncode != 0:
+        if os.path.exists(tmp_out):
+            os.unlink(tmp_out)
         err = result.stderr.decode('utf-8', errors='replace').strip()
         raise RuntimeError(
             f"luac failed (code {result.returncode}).\n\n"
             f"Syntax error in source file:\n{err}"
         )
 
-    return Path(output_path).stat().st_size, lua_version
+    try:
+        if Path(tmp_out).stat().st_size == 0:
+            raise RuntimeError("luac produced empty output; refusing to write it.")
+        detected = detect_lua_version(tmp_out)
+        if detected is None:
+            raise RuntimeError("luac output has no Lua bytecode header; refusing to write it.")
+        if detected != lua_version:
+            raise RuntimeError(
+                f"luac output is Lua {detected}, expected {lua_version}; refusing to write it.")
+        _atomic_replace(Path(tmp_out), output)
+    finally:
+        if os.path.exists(tmp_out):
+            os.unlink(tmp_out)
+
+    return output.stat().st_size, lua_version
 
 
 def batch_decrypt(input_dir: str, output_dir: str,
                   lua_version: str = LUA_DEFAULT_DECRYPT) -> tuple[int, int, list[str]]:
-    in_root  = Path(input_dir)
-    out_root = Path(output_dir)
-
-    if not in_root.exists() or not in_root.is_dir():
-        raise RuntimeError("Input folder does not exist or is not a folder.")
-
+    in_root, out_root = _check_batch_roots(input_dir, output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
     success = fail = 0
     errors: list[str] = []
+    seen_outputs: set[str] = set()
+    files = sorted(in_root.rglob("*"))  # snapshot before writing anything
 
-    for file in in_root.rglob("*"):
-        if not file.is_file():
+    for file in files:
+        if file.is_symlink() or not file.is_file():
             continue
         if file.suffix.lower() not in [".lua", ".luac"]:
             continue
@@ -509,6 +597,11 @@ def batch_decrypt(input_dir: str, output_dir: str,
         out_dir  = out_root / rel_path.parent
         out_dir.mkdir(parents=True, exist_ok=True)
         out_file = out_dir / f"{file.stem}_decrypted.lua"
+        if str(out_file) in seen_outputs:
+            fail += 1
+            errors.append(f"{file}: output collision, {out_file} already produced in this batch")
+            continue
+        seen_outputs.add(str(out_file))
 
         try:
             decrypt(str(file), str(out_file), lua_version)
@@ -522,19 +615,16 @@ def batch_decrypt(input_dir: str, output_dir: str,
 
 def batch_encrypt(input_dir: str, output_dir: str,
                   lua_version: str = LUA_DEFAULT_ENCRYPT) -> tuple[int, int, list[str]]:
-    in_root  = Path(input_dir)
-    out_root = Path(output_dir)
-
-    if not in_root.exists() or not in_root.is_dir():
-        raise RuntimeError("Input folder does not exist or is not a folder.")
-
+    in_root, out_root = _check_batch_roots(input_dir, output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
     success = fail = 0
     errors: list[str] = []
+    seen_outputs: set[str] = set()
+    files = sorted(in_root.rglob("*"))  # snapshot before writing anything
 
-    for file in in_root.rglob("*"):
-        if not file.is_file():
+    for file in files:
+        if file.is_symlink() or not file.is_file():
             continue
         if file.suffix.lower() != ".lua":
             continue
@@ -547,6 +637,11 @@ def batch_encrypt(input_dir: str, output_dir: str,
         if stem.endswith('_decrypted'):
             stem = stem[:-len('_decrypted')]
         out_file = out_dir / f"{stem}_encrypted.lua"
+        if str(out_file) in seen_outputs:
+            fail += 1
+            errors.append(f"{file}: output collision, {out_file} already produced in this batch")
+            continue
+        seen_outputs.add(str(out_file))
 
         try:
             encrypt(str(file), str(out_file), lua_version)
@@ -582,8 +677,7 @@ def gui_main():
 
     def get_icon_path() -> str | None:
         for c in [Path(sys.executable).parent / 'icon.ico',
-                  Path(__file__).parent / 'icon.ico',
-                  Path(os.getcwd()) / 'icon.ico']:
+                  Path(__file__).parent / 'icon.ico']:
             if c.exists():
                 return str(c)
         return None
@@ -945,14 +1039,17 @@ def gui_main():
         if not inp:
             messagebox.showwarning(tr('warning'), tr('select_input'), parent=root)
             return
+        tmp_path = None
         try:
-            with tempfile.NamedTemporaryFile(suffix='.lua', delete=False) as tmp:
-                tmp_path = tmp.name
+            tmp_path = str(Path(tempfile.gettempdir()) /
+                           ('fw_lua_preview_' + os.urandom(8).hex() + '.lua'))
             source, _ = decrypt(inp, tmp_path, ver_dec_var.get())
-            Path(tmp_path).unlink(missing_ok=True)
             open_preview(source, Path(inp).name)
         except Exception as e:
             messagebox.showerror(tr('preview_error'), str(e), parent=root)
+        finally:
+            if tmp_path:
+                Path(tmp_path).unlink(missing_ok=True)
 
     btn_preview = tk.Button(frm_dec, text=tr('preview'), bg=SUB, fg=FG,
                             relief='flat', font=('Segoe UI', 8), cursor='hand2',
